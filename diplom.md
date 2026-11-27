@@ -173,7 +173,11 @@ terraform {
   required_providers {
     yandex = {
       source = "yandex-cloud/yandex"
-      version = "~> 0.243"
+      version = "~> 0.100"
+    }
+    time = {
+      source  = "hashicorp/time"
+      version = ">= 0.9.0"
     }
   }
   required_version = ">=1.5.0"
@@ -182,18 +186,19 @@ terraform {
 provider "yandex" {
   cloud_id  = var.cloud_id
   folder_id = var.folder_id
-  zone = var.zone
 }
 ```
 Блок переменных Terraform в Яндекс Облаке (**variables.tf**):  
 ```
 variable "cloud_id" {
   type        = string
+  default     = "b1gph1m6av09n0f8h06f"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/cloud/get-id"
 }
 
 variable "folder_id" {
   type        = string
+  default     = "b1ga4hft0j50mk1sm7nq"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/folder/get-id"
 }
 
@@ -204,33 +209,42 @@ variable "zone" {
 }
 
 variable "bucket_name" {
-  type = string
-}
-```
-Блок создания сервисного аккаунта и выдачи ему минимально необходимой роли, создание S3 бакета (**main.tf**):  
-```
-# Сервисный аккаунт для управления инфраструктурой через Terraform
-resource "yandex_iam_service_account" "tf_sa" {
-  name        = "terraform-sa"
-  description = "Service account for Terraform infrastructure management"
-  folder_id   = var.folder_id
+  default     = "bucket-terraform"
+  type        = string
 }
 
-# Минимально достаточные права
-locals {
-  sa_roles = [
+variable "sa_name" {
+  description = "Service account name for Terraform"
+  type        = string
+  default     = "terraform-sa"
+}
+
+variable "sa_roles" {
+  description = "Minimal required roles for infrastructure management"
+  type        = list(string)
+  default = [
     "vpc.admin",
     "compute.admin",
     "k8s.admin",
     "k8s.clusters.agent",
     "load-balancer.admin",
     "iam.serviceAccounts.user",
-    "storage.admin"
+    "storage.admin",
+    "container-registry.images.puller"
   ]
+}
+```
+Блок создания сервисного аккаунта и выдачи ему минимально необходимой роли, создание S3 бакета (**main.tf**):  
+```
+# Сервисный аккаунт для управления инфраструктурой через Terraform
+resource "yandex_iam_service_account" "tf_sa" {
+  name        = var.sa_name
+  description = "Service account for Terraform infrastructure management"
+  folder_id   = var.folder_id
 }
 
 resource "yandex_resourcemanager_folder_iam_member" "tf_sa_roles" {
-  for_each  = toset(local.sa_roles)
+  for_each  = toset(var.sa_roles)
   folder_id = var.folder_id
   role      = each.key
   member    = "serviceAccount:${yandex_iam_service_account.tf_sa.id}"
@@ -269,9 +283,8 @@ resource "yandex_storage_bucket" "tf_state" {
 
   depends_on = [time_sleep.wait_for_iam]
 }
-```
-Нам потребуется сохранить ключи в локальный файл, чтобы основная инфраструктура могла подхватить их без ручного копирования. Пропишу в файле **outputs.tf**.  
-```
+
+# Автоматическая генерация файла ключа в папку infrastructure
 resource "local_file" "sa_key_file" {
   content = jsonencode({
     id                 = yandex_iam_service_account_key.tf_sa_auth_key.id
@@ -287,23 +300,26 @@ resource "local_file" "sa_key_file" {
 
 resource "local_file" "backend_config" {
   content = <<-EOT
+    bucket     = "${yandex_storage_bucket.tf_state.bucket}"
     access_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.access_key}"
     secret_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.secret_key}"
   EOT
   filename        = "${path.module}/../infrastructure/backend.tfvars"
   file_permission = "0600"
 }
-
+```
+Файл **outputs.tf**.  
+```
 output "service_account_id" {
   value = yandex_iam_service_account.tf_sa.id
 }
 ```
 Конфигурация первой папки готова можем запустить.  
 ```
-export YC_TOKEN=$(yc iam create-token)
+export TF_VAR_yc_token=$(yc iam create-token)
 cd service-bucket
 terraform init
-terraform apply -var="cloud_id=b1...." -var="folder_id=b1..." -var="bucket_name=bucket-terraform"
+terraform apply
 ```
 Необходимые ресурсы созданы:  
 
@@ -312,7 +328,7 @@ terraform apply -var="cloud_id=b1...." -var="folder_id=b1..." -var="bucket_name=
   ![Скрин 2](img/img2.png)  
 
 
-Перехожу в папку **infrastructure** для создания конфигурации Terrafrom для настройки S3-бэкенда и создания сети VPC с тремя подсетями в разных зонах доступности.  
+Перехожу в папку **infrastructure** для создания конфигурации Terrafrom для настройки S3-бэкенда и создания сети VPC с двумя подсетями в разных зонах доступности.  
 Пока структура дипломного задания следующая:  
 ```
 .
@@ -332,14 +348,14 @@ terraform apply -var="cloud_id=b1...." -var="folder_id=b1..." -var="bucket_name=
     ├── terraform.tfstate.backup
     └── variables.tf
 ```
-Как видим конфигурация outputs.tf отработала, созданы файлы с секретами для дальнейшего использования.  
+Как видим конфигурация main.tf отработала, созданы файлы с секретами для дальнейшего использования.  
 Создал файл **providers.tf**.  
 ```
 terraform {
   required_providers {
     yandex = {
       source = "yandex-cloud/yandex"
-      version = "~> 0.243"
+      version = "~> 0.100"
     }
   }
   required_version = ">=1.5.0"
@@ -349,9 +365,8 @@ backend "s3" {
     endpoints = {
       s3 = "https://storage.yandexcloud.net"
     }
-    bucket = "bucket-terraform"
     region = "ru-central1"
-    key    = "infra/terraform.tfstate"
+    key    = "infrastructure/terraform.tfstate"
 
     skip_region_validation      = true
     skip_credentials_validation = true
@@ -360,23 +375,28 @@ backend "s3" {
   }
 }
 
-
 provider "yandex" {
   service_account_key_file = "${path.module}/sa-key.json"
-  cloud_id  = var.cloud_id
-  folder_id = var.folder_id
-  zone = var.zone
+  cloud_id                 = var.cloud_id
+  folder_id                = var.folder_id
 }
 ```
 Файл **variables.tf**.  
 ```
+variable "image_name" {
+  type = string
+  default = "ubuntu-2204-lts"
+}
+
 variable "cloud_id" {
   type        = string
+  default     = "b1gph1m6av09n0f8h06f"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/cloud/get-id"
 }
 
 variable "folder_id" {
   type        = string
+  default     = "b1ga4hft0j50mk1sm7nq"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/folder/get-id"
 }
 
@@ -388,11 +408,12 @@ variable "zone" {
 
 variable "bucket_name" {
   type = string
+  default     = "bucket-terraform"
 }
 
-variable "sa_id" {
-  type        = string
-  description = "ID сервисного аккаунта из вывода bootstrap"
+variable "node_zones" {
+  type        = list(string)
+  default     = ["ru-central1-d", "ru-central1-a"]
 }
 ```
 Файл **network.tf**.  
@@ -401,11 +422,27 @@ resource "yandex_vpc_network" "develop" {
   name = "develop-network"
 }
 
+resource "yandex_vpc_gateway" "nat_gateway" {
+  name = "develop-nat-gateway"
+  shared_egress_gateway {}
+}
+
+resource "yandex_vpc_route_table" "nat_route_table" {
+  name       = "develop-nat-route-table"
+  network_id = yandex_vpc_network.develop.id
+
+  static_route {
+    destination_prefix = "0.0.0.0/0"
+    gateway_id         = yandex_vpc_gateway.nat_gateway.id
+  }
+}
+
 resource "yandex_vpc_subnet" "subnet_a" {
   name           = "develop-subnet-a"
   zone           = "ru-central1-a"
   network_id     = yandex_vpc_network.develop.id
   v4_cidr_blocks = ["10.10.1.0/24"]
+  route_table_id = yandex_vpc_route_table.nat_route_table.id
 }
 
 resource "yandex_vpc_subnet" "subnet_d" {
@@ -413,19 +450,13 @@ resource "yandex_vpc_subnet" "subnet_d" {
   zone           = "ru-central1-d"
   network_id     = yandex_vpc_network.develop.id
   v4_cidr_blocks = ["10.10.2.0/24"]
-}
-
-resource "yandex_vpc_subnet" "subnet_e" {
-  name           = "develop-subnet-e"
-  zone           = "ru-central1-e"
-  network_id     = yandex_vpc_network.develop.id
-  v4_cidr_blocks = ["10.10.3.0/24"]
+  route_table_id = yandex_vpc_route_table.nat_route_table.id
 }
 ```
-Произвожу инициализацию и запускаю код.  
+Конфигурации готовы, запускаем.  
 ```
 terraform init -backend-config=backend.tfvars
-terraform apply -var="cloud_id=b1...." -var="folder_id=b1..." -var="bucket_name=bucket-terraform"
+terraform apply
 ```
  
   ![Скрин 3](img/img3.png)  
@@ -456,36 +487,39 @@ terraform apply -var="cloud_id=b1...." -var="folder_id=b1..." -var="bucket_name=
   ![Скрин 4](img/img4.png)  
 
 
-
 ---
 ### Создание Kubernetes кластера
 При помощи Terraform подготовил 3 виртуальных машины Compute Cloud для создания Kubernetes-кластера. 
-Конфигурация **vms.tf**:  
+Конфигурация **vm.tf**:  
 ```
 data "yandex_compute_image" "ubuntu" {
-  family = "ubuntu-2004-lts"
+  family = var.image_name
 }
 
 resource "yandex_compute_instance" "master" {
-  name        = "master"
-  platform_id = "standard-v1"
+  name                      = "master"
+  hostname                  = "master"
+  platform_id               = "standard-v2"
+  allow_stopping_for_update = true
+  zone                      = var.zone
+
   resources {
-    cores         = 4
-    memory        = 2
-    core_fraction = 5
+    cores         = 2
+    memory        = 4
+    core_fraction = 50
    }
 
   boot_disk {
     initialize_params {
       image_id = data.yandex_compute_image.ubuntu.image_id
       type     = "network-hdd"
-      size     = 20
+      size     = 30
     }
   }
 
   metadata = {
     ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = "1"
+    serial-port-enable = 1
   }
 
   network_interface {
@@ -499,89 +533,109 @@ resource "yandex_compute_instance" "master" {
 
 resource "yandex_compute_instance" "node" {
   name        = "node-${count.index + 1}"
-  count = 2
+  hostname    = "node-${count.index + 1}"
+  count       = 2
   platform_id = "standard-v2"
-  zone = element(var.node_zones, count.index)
+  zone        = element(var.node_zones, count.index)
   resources {
     cores         = 2
-    memory        = 2
-    core_fraction = 5
+    memory        = 4
+    core_fraction = 50
    }
 
   boot_disk {
     initialize_params {
-      image_id = data.yandex_compute_image.ubuntu.id
+      image_id = data.yandex_compute_image.ubuntu.image_id
       type     = "network-hdd"
-      size     = 15
+      size     = 30
     }
   }
 
   metadata = {
-    ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = "1"
+    ssh-keys           = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
+    serial-port-enable = 1
   }
 
   network_interface {
-    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_e.id], count.index)
-    nat       = true
+    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_a.id], count.index)
+    nat       = false
   }
   scheduling_policy {
     preemptible = true
   }
 }
 ```
+У nod не будет публичных IP. Ansible будет подключаться по внутренним IP. Создаю файл **outputs.tf** для автоматического создания файла inventory.ini.  
+```
+output "master_external_ip" {
+  value = yandex_compute_instance.master.network_interface[0].nat_ip_address
+}
+
+resource "local_file" "kubespray_inv" {
+  filename = "${path.module}/../kubespray-inv/inventory.ini"
+  content  = <<-EOT
+    [all]
+    master ansible_host=${yandex_compute_instance.master.network_interface[0].nat_ip_address} ip=${yandex_compute_instance.master.network_interface[0].ip_address} ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/id_ed25519 ansible_ssh_common_args='-o StrictHostKeyChecking=no'
+    node-1 ansible_host=${yandex_compute_instance.node[0].network_interface[0].ip_address} ip=${yandex_compute_instance.node[0].network_interface[0].ip_address} ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/id_ed25519 ansible_ssh_common_args='-o StrictHostKeyChecking=no -o ProxyJump=ubuntu@${yandex_compute_instance.master.network_interface[0].nat_ip_address}'
+    node-2 ansible_host=${yandex_compute_instance.node[1].network_interface[0].ip_address} ip=${yandex_compute_instance.node[1].network_interface[0].ip_address} ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/id_ed25519 ansible_ssh_common_args='-o StrictHostKeyChecking=no -o ProxyJump=ubuntu@${yandex_compute_instance.master.network_interface[0].nat_ip_address}'
+
+    [kube_control_plane]
+    master
+
+    [etcd]
+    master
+
+    [kube_node]
+    node-1
+    node-2
+
+    [calico_rr]
+
+    [k8s_cluster:children]
+    kube_control_plane
+    kube_node
+    calico_rr
+  EOT
+}
+```
+После запуска терраформ получаем 3 виртуальных машины на Compute Cloud.  
+
   ![Скрин 5](img/img5.png)  
 
-Подготавливаю ansible конфигурацию с помощью kubespray на мастере.  
+При ProxyJump подключениие с master на nodы использует мой локальный приватный ключ id_ed25519, перед запуском ansible-playbook добавляю ключ в ssh-agent. Он автоматически выполнит аутентификацию на приватных нодах без копирования приватного ключа на master.   
 ```
-sudo apt update -y
-sudo apt install software-properties-common
-sudo add-apt-repository ppa:deadsnakes/ppa
-sudo apt update -y
-sudo apt install git pip python3.9 -y
+eval $(ssh-agent -s)
+ssh-add ~/.ssh/id_ed25519
 
-sudo -i
-curl https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-python3 get-pip.py
-
-# выполняю от пользователя
+```
+Подготовливаю Kubespray и запускаю установку кластера:
+```
+cd ..
 git clone https://github.com/kubernetes-sigs/kubespray.git
-cd kubespray/
-git checkout release-2.25
-pip3 install -r requirements.txt
+cd kubespray
+python3 -m venv venv
+source venv/bin/activate
+pip install -U pip
+pip install -r requirements.txt
 
-# Copy ``inventory/sample`` as ``inventory/mycluster``
 cp -rfp inventory/sample inventory/mycluster
+cp ../kubespray-inventory/inventory.ini inventory/mycluster/inventory.ini
 
-# Update Ansible inventory file with inventory builder
-declare -a IPS=(10.10.1.5 10.10.2.7 10.10.3.33)
-CONFIG_FILE=inventory/mycluster/hosts.yaml python3.10 contrib/inventory_builder/inventory.py ${IPS[@]}
+# Добавляю внешний IP мастера в сертификат API-сервера
+echo "supplementary_addresses_in_ssl_keys: [89.169.133.175]" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
 
-# Редактирую файл inventory/mycluster/hosts.yaml
-nano inventory/mycluster/hosts.yaml
-
-ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
-cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/authorized_keys
-
-#в нодах включил вход по паролю для проброски ssh ключа
-sudo passwd ubuntu
-sudo nano /etc/ssh/sshd_config
-sudo grep -rn "PasswordAuthentication" /etc/ssh/sshd_config.d/
-sudo systemctl restart ssh
-
-ssh-copy-id ubuntu@10.10.2.7
-ssh-copy-id ubuntu@10.10.3.33
-
-#в нодах отключил вход по паролю, запускаю ansible-playbook
-
-ansible-playbook -i inventory/mycluster/hosts.yaml cluster.yml -b -v &
-
-mkdir ~/.kube
-sudo cp /etc/kubernetes/admin.conf ~/.kube/config
-sudo chown $(id -u):$(id -g) ~/.kube/config
+# Запускаю установку Kubernetes
+ansible-playbook -i inventory/mycluster/inventory.ini --become --become-user=root cluster.yml
 ```
   ![Скрин 6](img/img6.png)  
+
+Копирую свежий конфиг кластера с мастер-ноды.  
+```
+mkdir -p ~/.kube
+ssh -i ~/.ssh/id_ed25519 ubuntu@89.169.133.175 "sudo cat /etc/kubernetes/admin.conf" > ~/.kube/config
+chmod 600 ~/.kube/config
+```
+В конфигурационном файле меняю внутренний IP на публичный IP мастера.  
 
 В результате мы получили:  
 1. Работоспособный Kubernetes кластер.  
@@ -659,8 +713,9 @@ docker push cr.yandex/<REGISTRY_ID>/test-app:v1.0.0
 
 ---
 ### Подготовка cистемы мониторинга и деплой приложения
-Воспользуюсь предложенным пакетом **kube-prometheus**. Проверяю свою версию кубернетес на мастер ноде командой ```kubectl version```. И клонирую свою версию kube-prometheus в домашнюю директорию мастер машины.  
+Воспользуюсь предложенным пакетом **kube-prometheus**. Проверяю свою версию кубернетес на мастер ноде командой ```kubectl version```. И клонирую свою версию kube-prometheus в папку с проектом.  
 ```
+cd ~/devops-diplom-yandexcloud
 git clone https://github.com/prometheus-operator/kube-prometheus.git
 cd kube-prometheus
 ```
@@ -675,36 +730,27 @@ kubectl apply -f manifests/
 ```
 Проверяю статус запуска подов: 
 ```
-kubectl get pods -n monitoring -w
+kubectl get pods -n monitoring
 ```
   ![Скрин 12](img/img12.png)  
 
-Проблема со скачиванием, серверы Yandex Cloud не могут достучаться до серверов авторизации Docker Hub.  
-Создаю конфигурацию зеркала для docker.io.  
-```
-cd ~/kubespray
-ansible all -i inventory/mycluster/hosts.yaml -b -m shell -a 'mkdir -p /etc/containerd/certs.d/docker.io && printf "server = \"https://registry-1.docker.io\"\n\n[host.\"https://cr.yandex\"]\n  capabilities = [\"pull\", \"resolve\"]\n\n[host.\"https://gcr.io\"]\n  capabilities = [\"pull\", \"resolve\"]\n" > /etc/containerd/certs.d/docker.io/hosts.toml && systemctl restart containerd'
-ansible all -i inventory/mycluster/hosts.yaml -b -m shell -a '
-  sed -i "/\[plugins\.\"io\.containerd\.grpc\.v1\.cri\"\.registry\]/a \      config_path = \"/etc/containerd/certs.d\"" /etc/containerd/config.toml
-  systemctl restart containerd
-'
-```
+
   ![Скрин 13](img/img13.png)  
 
-  ![Скрин 14](img/img14.png)  
-
-Видим что поды и сервисы запущены. Только grafana имеет формат Cluster IP и недоступен по внешему IP. Поэтому меняю тип сервиса на NodePort. 
-До этого для удобства в работе, скопирую конфиг с мастера на свой ноутбук. Управлять кластером буду оттуда. После копирования меняю IP адрес в конфигурации на внешний. Добавляю строку ```--insecure-skip-tls-verify=true``` в файл ~/.kube/config вместо ```certificate-authority-data```. 
+Видим что поды и сервисы запущены. Только grafana имеет формат Cluster IP и недоступен по внешему IP. Поэтому меняю тип сервиса на NodePort. Также удаляю ограничивающую NetworkPolicy для Grafana. Он запрещает внешний трафик к подам мониторинга.  
 ```
-mkdir -p ~/.kube
-scp ubuntu@84.252.129.11:/home/ubuntu/.kube/config ~/.kube/config
-chmod 600 ~/.kube/config
+kubectl delete networkpolicy grafana -n monitoring
 # сервис на NodePort
-kubectl patch svc grafana -n monitoring --type='json' -p='[
-  {"op": "replace", "path": "/spec/type", "value": "NodePort"},
-  {"op": "add", "path": "/spec/ports/0/nodePort", "value": 30300}
-]'
+kubectl patch svc grafana -n monitoring -p '{"spec": {"type": "NodePort", "ports": [{"name": "http", "port": 3000, "targetPort": "http", "nodePort": 30300}]}}'
 ```
+   ![Скрин 14](img/img14.png)  
+
+Проверяю работу Grafana. Перехожу на страницу http://89.169.133.175:30300/. Страница открывается, но prometheus показывает ошибку "Data source not found". Удалось достич работоспособности путём замены образа в grafana на стабильный релиз.  
+```
+kubectl set image deployment/grafana grafana=grafana/grafana:11.2.2 -n monitoring
+kubectl rollout status deployment grafana -n monitoring
+```
+В итоге дашборды заработали.  
    ![Скрин 15](img/img15.png)  
 
 Разверну тестовое приложение. Для этого создаю конфигурацию **app.yaml**.  
@@ -775,17 +821,61 @@ kubectl apply -f app.yaml
 
    ![Скрин 17](img/img17.png)  
 
-   ![Скрин 18](img/img18.png)  добавить скрины тестового прил нода2
+Приложение доступно по публичному IP мастера.  
+Воркер ноды находятся в приватных подсетях без публичных IP. Поэтому создам Yandex Network Load Balancer который выдаст один белый IP адрес и будет маршрутизировать.  
+Создаю файл **loadbal.tf**.  
+```
+resource "yandex_lb_target_group" "workers_tg" {
+  name      = "workers-target-group"
+  region_id = "ru-central1"
 
-   ![Скрин 19](img/img19.png)  добавить скрины тестового прил нода3   
+  dynamic "target" {
+    for_each = yandex_compute_instance.node
+    content {
+      subnet_id = target.value.network_interface.0.subnet_id
+      address   = target.value.network_interface.0.ip_address
+    }
+  }
+}
 
-Приложение доступно на всех нодах.
+resource "yandex_lb_network_load_balancer" "nlb" {
+  name = "external-nlb"
 
+  listener {
+    name        = "test-app-listener"
+    port        = 80
+    target_port = 30080
+    external_address_spec {
+      ip_version = "ipv4"
+    }
+  }
 
+  listener {
+    name        = "grafana-listener"
+    port        = 3000
+    target_port = 30300
+    external_address_spec {
+      ip_version = "ipv4"
+    }
+  }
 
+  attached_target_group {
+    target_group_id = yandex_lb_target_group.workers_tg.id
 
+    healthcheck {
+      name = "http-app-check"
+      http_options {
+        port = 30080
+        path = "/"
+      }
+    }
+  }
+}
+```
+Применяю изменения.  
 
 ### Деплой инфраструктуры в terraform pipeline
+В результате выполнения этого задания я должен получить http доступ на 80 порту к web интерфейсу grafana и http доступ на 80 порту к тестовому приложению. 
 
 
 

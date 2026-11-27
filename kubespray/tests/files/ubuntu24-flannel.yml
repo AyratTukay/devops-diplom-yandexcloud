@@ -1,0 +1,11 @@
+---
+cloud_image: ubuntu-2404
+cluster_layout:
+  - node_groups: ["kube_control_plane", "etcd", "kube_node"]
+  - node_groups: ["kube_control_plane", "etcd", "kube_node"]
+  - node_groups: ["etcd", "kube_node"]
+
+kube_network_plugin: flannel
+
+# Exercise the inventory opt-out from the default configuration imports.
+containerd_config_imports: []
