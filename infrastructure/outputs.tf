@@ -29,7 +29,7 @@ resource "local_file" "kubespray_inv" {
   EOT
 }
 
-output "nlb_external_ip" {
-  description = "External IP of Yandex Network Load Balancer"
-  value       = one(tolist(yandex_lb_network_load_balancer.nlb.listener)[0].external_address_spec).address
+output "Ingress_Load_Balancer_Address" {
+  value       = yandex_lb_network_load_balancer.lb-ingress.listener.*.external_address_spec[0].*.address
+  description = "Адрес сетевого балансировщика для Ingress"
 }

@@ -25,7 +25,6 @@ resource "yandex_compute_instance" "master" {
 
   metadata = {
     ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = 1
   }
 
   network_interface {
@@ -53,18 +52,17 @@ resource "yandex_compute_instance" "node" {
     initialize_params {
       image_id = data.yandex_compute_image.ubuntu.image_id
       type     = "network-hdd"
-      size     = 30
+      size     = 20
     }
   }
 
   metadata = {
-    ssh-keys           = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = 1
+    ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
   }
 
   network_interface {
-    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_a.id], count.index)
-    nat       = false
+    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_e.id], count.index)
+    nat       = true
   }
   scheduling_policy {
     preemptible = true

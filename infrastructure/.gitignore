@@ -122,3 +122,10 @@ tmp.md
 # Ansible collection files
 kubernetes_sigs-kubespray*tar.gz
 ansible_collections
+# Terraform
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.backup
+# Секреты, сгенерированные service-bucket
+infrastructure/sa-key.json
+infrastructure/backend.hcl

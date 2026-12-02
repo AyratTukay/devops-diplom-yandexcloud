@@ -186,6 +186,7 @@ terraform {
 provider "yandex" {
   cloud_id  = var.cloud_id
   folder_id = var.folder_id
+  token = var.yc_token
 }
 ```
 Блок переменных Terraform в Яндекс Облаке (**variables.tf**):  
@@ -200,6 +201,11 @@ variable "folder_id" {
   type        = string
   default     = "b1ga4hft0j50mk1sm7nq"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/folder/get-id"
+}
+
+variable "yc_token" {
+  type      = string
+  sensitive = true
 }
 
 variable "zone" {
@@ -224,13 +230,16 @@ variable "sa_roles" {
   type        = list(string)
   default = [
     "vpc.admin",
+    "vpc.publicAdmin",
     "compute.admin",
     "k8s.admin",
     "k8s.clusters.agent",
     "load-balancer.admin",
     "iam.serviceAccounts.user",
     "storage.admin",
-    "container-registry.images.puller"
+    "container-registry.admin",
+    "resource-manager.viewer",
+    "dns.admin"
   ]
 }
 ```
@@ -300,9 +309,17 @@ resource "local_file" "sa_key_file" {
 
 resource "local_file" "backend_config" {
   content = <<-EOT
-    bucket     = "${yandex_storage_bucket.tf_state.bucket}"
+    bucket   = "${yandex_storage_bucket.tf_state.bucket}"
+    key      = "infrastructure/terraform.tfstate"
+    region   = "ru-central1"
+    endpoints = { s3 = "https://storage.yandexcloud.net"}
+
     access_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.access_key}"
     secret_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.secret_key}"
+
+    skip_region_validation      = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
   EOT
   filename        = "${path.module}/../infrastructure/backend.tfvars"
   file_permission = "0600"
@@ -328,7 +345,7 @@ terraform apply
   ![Скрин 2](img/img2.png)  
 
 
-Перехожу в папку **infrastructure** для создания конфигурации Terrafrom для настройки S3-бэкенда и создания сети VPC с двумя подсетями в разных зонах доступности.  
+Перехожу в папку **infrastructure** для создания конфигурации Terrafrom для настройки S3-бэкенда и создания сети VPC с тремя подсетями в разных зонах доступности.  
 Пока структура дипломного задания следующая:  
 ```
 .
@@ -357,11 +374,15 @@ terraform {
       source = "yandex-cloud/yandex"
       version = "~> 0.100"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = ">= 0.9.0"
+    }
   }
   required_version = ">=1.5.0"
 
 
-backend "s3" {
+  backend "s3" {
     endpoints = {
       s3 = "https://storage.yandexcloud.net"
     }
@@ -379,6 +400,7 @@ provider "yandex" {
   service_account_key_file = "${path.module}/sa-key.json"
   cloud_id                 = var.cloud_id
   folder_id                = var.folder_id
+  zone                     = var.zone
 }
 ```
 Файл **variables.tf**.  
@@ -390,13 +412,11 @@ variable "image_name" {
 
 variable "cloud_id" {
   type        = string
-  default     = "b1gph1m6av09n0f8h06f"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/cloud/get-id"
 }
 
 variable "folder_id" {
   type        = string
-  default     = "b1ga4hft0j50mk1sm7nq"
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/folder/get-id"
 }
 
@@ -406,14 +426,14 @@ variable "zone" {
   description = "https://cloud.yandex.ru/docs/overview/concepts/geo-scope"
 }
 
-variable "bucket_name" {
-  type = string
-  default     = "bucket-terraform"
+variable "admin_cidr" {
+  type        = string
+  description = "CIDR администратора для SSH и k8s API, например 203.0.113.10/32"
 }
 
 variable "node_zones" {
   type        = list(string)
-  default     = ["ru-central1-d", "ru-central1-a"]
+  default     = ["ru-central1-d", "ru-central1-e"]
 }
 ```
 Файл **network.tf**.  
@@ -422,27 +442,11 @@ resource "yandex_vpc_network" "develop" {
   name = "develop-network"
 }
 
-resource "yandex_vpc_gateway" "nat_gateway" {
-  name = "develop-nat-gateway"
-  shared_egress_gateway {}
-}
-
-resource "yandex_vpc_route_table" "nat_route_table" {
-  name       = "develop-nat-route-table"
-  network_id = yandex_vpc_network.develop.id
-
-  static_route {
-    destination_prefix = "0.0.0.0/0"
-    gateway_id         = yandex_vpc_gateway.nat_gateway.id
-  }
-}
-
 resource "yandex_vpc_subnet" "subnet_a" {
   name           = "develop-subnet-a"
   zone           = "ru-central1-a"
   network_id     = yandex_vpc_network.develop.id
   v4_cidr_blocks = ["10.10.1.0/24"]
-  route_table_id = yandex_vpc_route_table.nat_route_table.id
 }
 
 resource "yandex_vpc_subnet" "subnet_d" {
@@ -450,7 +454,13 @@ resource "yandex_vpc_subnet" "subnet_d" {
   zone           = "ru-central1-d"
   network_id     = yandex_vpc_network.develop.id
   v4_cidr_blocks = ["10.10.2.0/24"]
-  route_table_id = yandex_vpc_route_table.nat_route_table.id
+}
+
+resource "yandex_vpc_subnet" "subnet_e" {
+  name           = "develop-subnet-e"
+  zone           = "ru-central1-e"
+  network_id     = yandex_vpc_network.develop.id
+  v4_cidr_blocks = ["10.10.3.0/24"]
 }
 ```
 Конфигурации готовы, запускаем.  
@@ -519,7 +529,6 @@ resource "yandex_compute_instance" "master" {
 
   metadata = {
     ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = 1
   }
 
   network_interface {
@@ -547,25 +556,25 @@ resource "yandex_compute_instance" "node" {
     initialize_params {
       image_id = data.yandex_compute_image.ubuntu.image_id
       type     = "network-hdd"
-      size     = 30
+      size     = 20
     }
   }
 
   metadata = {
-    ssh-keys           = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
-    serial-port-enable = 1
+    ssh-keys = "ubuntu:${file("~/.ssh/id_ed25519.pub")}"
   }
 
   network_interface {
-    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_a.id], count.index)
-    nat       = false
+    subnet_id = element([yandex_vpc_subnet.subnet_d.id, yandex_vpc_subnet.subnet_e.id], count.index)
+    nat       = true
   }
   scheduling_policy {
     preemptible = true
   }
 }
+
 ```
-У nod не будет публичных IP. Ansible будет подключаться по внутренним IP. Создаю файл **outputs.tf** для автоматического создания файла inventory.ini.  
+Ansible будет подключаться по внутренним IP. Создаю файл **outputs.tf** для автоматического создания файла inventory.ini.  
 ```
 output "master_external_ip" {
   value = yandex_compute_instance.master.network_interface[0].nat_ip_address
@@ -597,10 +606,63 @@ resource "local_file" "kubespray_inv" {
     calico_rr
   EOT
 }
+
+output "Ingress_Load_Balancer_Address" {
+  value       = yandex_lb_network_load_balancer.lb-ingress.listener.*.external_address_spec[0].*.address
+  description = "Адрес сетевого балансировщика для Ingress"
+}
 ```
-После запуска терраформ получаем 3 виртуальных машины на Compute Cloud.  
+
+
+```
+terraform init -reconfigure -backend-config=backend.tfvars
+```
+Создаю директорию kubespray-inv и запускаю терраформ, получаем 3 виртуальных машины на Compute Cloud.  
 
   ![Скрин 5](img/img5.png)  
+
+Устанавливаю балансировщик и добавляю DNS зоны. Создаю файл **lb.tf**.  
+```
+resource "yandex_lb_target_group" "lb-group" {
+  name      = "lb-group"
+  region_id = "ru-central1"
+
+  dynamic "target" {
+    for_each = yandex_compute_instance.node
+    content {
+      subnet_id = target.value.network_interface[0].subnet_id
+      address   = target.value.network_interface[0].ip_address
+    }
+  }
+}
+
+resource "yandex_lb_network_load_balancer" "lb-ingress" {
+  name = "lb-ingress"
+
+  listener {
+    name        = "lb-ingress"
+    port        = 80
+    target_port = 30080
+    external_address_spec {
+      ip_version = "ipv4"
+    }
+  }
+
+  attached_target_group {
+    target_group_id = yandex_lb_target_group.lb-group.id
+
+    healthcheck {
+      name = "http-healthcheck"
+      tcp_options {
+        port = 30080
+      }
+    }
+  }
+  depends_on = [yandex_lb_target_group.lb-group]
+}
+```
+  ![Скрин 5.1](img/img5.1.png)  
+
 
 При ProxyJump подключениие с master на nodы использует мой локальный приватный ключ id_ed25519, перед запуском ansible-playbook добавляю ключ в ssh-agent. Он автоматически выполнит аутентификацию на приватных нодах без копирования приватного ключа на master.   
 ```
@@ -619,24 +681,24 @@ pip install -U pip
 pip install -r requirements.txt
 
 cp -rfp inventory/sample inventory/mycluster
-cp ../kubespray-inventory/inventory.ini inventory/mycluster/inventory.ini
+cp ../kubespray-inv/inventory.ini inventory/mycluster/inventory.ini
 
 # Добавляю внешний IP мастера в сертификат API-сервера
-echo "supplementary_addresses_in_ssl_keys: [89.169.133.175]" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
+echo "supplementary_addresses_in_ssl_keys: [62.84.112.24]" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
+echo "local_path_provisioner_enabled: true" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
 
 # Запускаю установку Kubernetes
-ansible-playbook -i inventory/mycluster/inventory.ini --become --become-user=root cluster.yml
+ansible-playbook -i inventory/mycluster/inventory.ini -b -v cluster.yml
 ```
   ![Скрин 6](img/img6.png)  
 
-Копирую свежий конфиг кластера с мастер-ноды.  
+Копирую свежий конфиг кластера с мастер-ноды.
 ```
 mkdir -p ~/.kube
-ssh -i ~/.ssh/id_ed25519 ubuntu@89.169.133.175 "sudo cat /etc/kubernetes/admin.conf" > ~/.kube/config
+ssh -i ~/.ssh/id_ed25519 ubuntu@51.250.93.28 "sudo cat /etc/kubernetes/admin.conf" > ~/.kube/config
 chmod 600 ~/.kube/config
 ```
-В конфигурационном файле меняю внутренний IP на публичный IP мастера.  
-
+В конфигурационном файле меняю внутренний IP на публичный IP мастера.
 В результате мы получили:  
 1. Работоспособный Kubernetes кластер.  
 2. В файле `~/.kube/config` находятся данные для доступа к кластеру.  
@@ -697,7 +759,7 @@ CMD ["nginx", "-g", "daemon off;"]
 Отправляю репозиторий в [GitHub](https://github.com/AyratTukay/test-app).  
 Образ буду загружать в Yandex Container Registry. Создаю реестр в Yandex Cloud.  
 ```
-yc container registry create --name my-registry --folder-id <b1ga...>
+yc container registry create --name my-registry --folder-id b1ga4hft0j50mk1sm7nq
 ```
 Авторизирую Docker и загружаю образ: 
 ```
@@ -708,7 +770,6 @@ docker push cr.yandex/<REGISTRY_ID>/test-app:v1.0.0
   ![Скрин 9](img/img9.png)  
 
   ![Скрин 10](img/img10.png)  
-
 
 
 ---
@@ -745,7 +806,7 @@ kubectl patch svc grafana -n monitoring -p '{"spec": {"type": "NodePort", "ports
 ```
    ![Скрин 14](img/img14.png)  
 
-Проверяю работу Grafana. Перехожу на страницу http://89.169.133.175:30300/. Страница открывается, но prometheus показывает ошибку "Data source not found". Удалось достич работоспособности путём замены образа в grafana на стабильный релиз.  
+Проверяю работу Grafana. Перехожу на страницу http://51.250.93.28:30300/. Страница открывается, но prometheus показывает ошибку "Data source not found". Удалось достич работоспособности путём замены образа в grafana на стабильный релиз.  
 ```
 kubectl set image deployment/grafana grafana=grafana/grafana:11.2.2 -n monitoring
 kubectl rollout status deployment grafana -n monitoring
@@ -784,11 +845,11 @@ spec:
             - containerPort: 80
           resources:
             requests:
-              cpu: "50m"
-              memory: "64Mi"
+              cpu: "500m"
+              memory: "100Mi"
             limits:
-              cpu: "100m"
-              memory: "128Mi"
+              cpu: "500m"
+              memory: "100Mi"
 ---
 apiVersion: v1
 kind: Service
@@ -800,8 +861,8 @@ spec:
   selector:
     app: test-nginx-app
   ports:
-    - port: 80
-      targetPort: 80
+    - protocol: TCP
+      port: 80
       nodePort: 30080
 ```
 Создаю namespace test-app и IAM-токен:  
@@ -821,28 +882,69 @@ kubectl apply -f app.yaml
 
    ![Скрин 17](img/img17.png)  
 
-Приложение доступно по публичному IP мастера.  
-Воркер ноды находятся в приватных подсетях без публичных IP. Поэтому создам Yandex Network Load Balancer который выдаст один белый IP адрес и будет маршрутизировать.  
-Создаю файл **loadbal.tf**.  
-```
-resource "yandex_lb_target_group" "workers_tg" {
-  name      = "workers-target-group"
-  region_id = "ru-central1"
+Приложение доступно по публичному IP мастера и по IP балансировщика.   
 
-  dynamic "target" {
-    for_each = yandex_compute_instance.node
-    content {
-      subnet_id = target.value.network_interface.0.subnet_id
-      address   = target.value.network_interface.0.ip_address
+### Деплой инфраструктуры в terraform pipeline
+В результате выполнения этого задания я должен получить http доступ на 80 порту к web интерфейсу grafana и http доступ на 80 порту к тестовому приложению. Для этого буду использовать Ingress NGINX Controller. Устанавливаю Ingress и переключаю порты.  
+```
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.9.6/deploy/static/provider/cloud/deploy.yaml
+
+# Освобождаем NodePort 30080 и 30300
+kubectl patch svc test-nginx-service -n test-app -p '{"spec": {"type": "ClusterIP"}}'
+kubectl patch svc grafana -n monitoring -p '{"spec": {"type": "ClusterIP"}}'
+
+# Назначаем NodePort 30080 на Ingress NGINX
+kubectl patch svc ingress-nginx-controller -n ingress-nginx -p '{"spec": {"type": "NodePort", "ports": [{"name": "http", "port": 80, "targetPort": "http", "nodePort": 30080}, {"name": "https", "port": 443, "targetPort": "https", "nodePort": 30443}]}}'
+```
+Проверяю под контроллера:  
+```
+kubectl get pods -n ingress-nginx
+```
+   ![Скрин 19](img/img19.png)  
+
+Nginx-controller установился только на node1. Увеличиваю количество реплик.  
+
+```
+kubectl scale deployment ingress-nginx-controller -n ingress-nginx --replicas=2
+kubectl patch deployment ingress-nginx-controller -n ingress-nginx --type=strategic -p '
+{
+  "spec": {
+    "template": {
+      "spec": {
+        "affinity": {
+          "podAntiAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [
+              {
+                "labelSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/component": "controller",
+                    "app.kubernetes.io/instance": "ingress-nginx"
+                  }
+                },
+                "topologyKey": "kubernetes.io/hostname"
+              }
+            ]
+          }
+        }
+      }
     }
   }
-}
+}'
+```
+Проверяю:
+```
+kubectl get pods -n ingress-nginx -o wide
+kubectl get endpointslices -n ingress-nginx -l kubernetes.io/service-name=ingress-nginx-controller
+```
+   ![Скрин 22](img/img22.png)  
 
-resource "yandex_lb_network_load_balancer" "nlb" {
-  name = "external-nlb"
+Обновляю код **lb.tf**. Оставляю один listener на 80 порту и меняю healthcheck.  
+```
+resource "yandex_lb_network_load_balancer" "lb-ingress" {
+  name = "lb-ingress"
 
   listener {
-    name        = "test-app-listener"
+    name        = "lb-ingress"
     port        = 80
     target_port = 30080
     external_address_spec {
@@ -850,43 +952,98 @@ resource "yandex_lb_network_load_balancer" "nlb" {
     }
   }
 
-  listener {
-    name        = "grafana-listener"
-    port        = 3000
-    target_port = 30300
-    external_address_spec {
-      ip_version = "ipv4"
-    }
-  }
-
   attached_target_group {
-    target_group_id = yandex_lb_target_group.workers_tg.id
+    target_group_id = yandex_lb_target_group.lb-group.id
 
     healthcheck {
-      name = "http-app-check"
-      http_options {
+      name = "http-healthcheck"
+      tcp_options {
         port = 30080
-        path = "/"
       }
     }
   }
+  depends_on = [yandex_lb_target_group.lb-group]
 }
 ```
 Применяю изменения.  
+Создаю Ingress-ресурсы для приложения и Grafana (**ingress.yaml**).  
+```
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: test-app-ingress
+  namespace: test-app
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.51.250.77.177.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: test-nginx-service
+                port:
+                  number: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: grafana-ingress
+  namespace: monitoring
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: grafana.51.250.77.177.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: grafana
+                port:
+                  number: 3000
+```
+Применяю манифест.  
+```
+cd ~/devops-diplom-yandexcloud/manifest
+kubectl apply -f ingress.yaml
+```
+   ![Скрин 20](img/img20.png)  
 
-### Деплой инфраструктуры в terraform pipeline
-В результате выполнения этого задания я должен получить http доступ на 80 порту к web интерфейсу grafana и http доступ на 80 порту к тестовому приложению. 
+   ![Скрин 21](img/img21.png)  
 
-
-
-
-
-
-1. Если на первом этапе вы не воспользовались [Terraform Cloud](https://app.terraform.io/), то задеплойте и настройте в кластере [atlantis](https://www.runatlantis.io/) для отслеживания изменений инфраструктуры. Альтернативный вариант 3 задания: вместо Terraform Cloud или atlantis настройте на автоматический запуск и применение конфигурации terraform из вашего git-репозитория в выбранной вами CI-CD системе при любом комите в main ветку. Предоставьте скриншоты работы пайплайна из CI/CD системы.
-
-Ожидаемый результат:
-1. Git репозиторий с конфигурационными файлами для настройки Kubernetes.
-2. Http доступ на 80 порту к web интерфейсу grafana.
+Получили:  
+1. Http доступ на 80 порту к web интерфейсу grafana.
 3. Дашборды в grafana отображающие состояние Kubernetes кластера.
 4. Http доступ на 80 порту к тестовому приложению.
-5. Atlantis или terraform cloud или ci/cd-terraform
+
+
+
+### Установка и настройка CI/CD
+
+CI/CD буду настраивать с использованием GitHub Actions.  
+
+
+
+
+
+
+
+
+Осталось настроить ci/cd систему для автоматической сборки docker image и деплоя приложения при изменении кода.
+
+Цель:
+
+1. Автоматическая сборка docker образа при коммите в репозиторий с тестовым приложением.
+2. Автоматический деплой нового docker образа.
+
+Можно использовать [teamcity](https://www.jetbrains.com/ru-ru/teamcity/), [jenkins](https://www.jenkins.io/), [GitLab CI](https://about.gitlab.com/stages-devops-lifecycle/continuous-integration/) или GitHub Actions.
+
+Ожидаемый результат:
+
+1. Интерфейс ci/cd сервиса доступен по http.
+2. При любом коммите в репозиторие с тестовым приложением происходит сборка и отправка в регистр Docker образа.
+3. При создании тега (например, v1.0.0) происходит сборка и отправка с соответствующим label в регистри, а также деплой соответствующего Docker образа в кластер Kubernetes.

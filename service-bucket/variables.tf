@@ -10,6 +10,11 @@ variable "folder_id" {
   description = "https://cloud.yandex.ru/docs/resource-manager/operations/folder/get-id"
 }
 
+variable "yc_token" {
+  type      = string
+  sensitive = true
+}
+
 variable "zone" {
   type        = string
   default     = "ru-central1-a"
@@ -32,12 +37,15 @@ variable "sa_roles" {
   type        = list(string)
   default = [
     "vpc.admin",
+    "vpc.publicAdmin",
     "compute.admin",
     "k8s.admin",
     "k8s.clusters.agent",
     "load-balancer.admin",
     "iam.serviceAccounts.user",
     "storage.admin",
-    "container-registry.images.puller"
+    "container-registry.admin",
+    "resource-manager.viewer",
+    "dns.admin"
   ]
 }

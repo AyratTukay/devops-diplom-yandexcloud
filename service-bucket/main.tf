@@ -62,9 +62,17 @@ resource "local_file" "sa_key_file" {
 
 resource "local_file" "backend_config" {
   content = <<-EOT
-    bucket     = "${yandex_storage_bucket.tf_state.bucket}"
+    bucket   = "${yandex_storage_bucket.tf_state.bucket}"
+    key      = "infrastructure/terraform.tfstate"
+    region   = "ru-central1"
+    endpoints = { s3 = "https://storage.yandexcloud.net"}
+
     access_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.access_key}"
     secret_key = "${yandex_iam_service_account_static_access_key.tf_sa_static_key.secret_key}"
+
+    skip_region_validation      = true
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
   EOT
   filename        = "${path.module}/../infrastructure/backend.tfvars"
   file_permission = "0600"
