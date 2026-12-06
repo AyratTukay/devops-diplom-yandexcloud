@@ -621,7 +621,7 @@ terraform init -reconfigure -backend-config=backend.tfvars
 
   ![Скрин 5](img/img5.png)  
 
-Устанавливаю балансировщик и добавляю DNS зоны. Создаю файл **lb.tf**.  
+Устанавливаю балансировщик. Создаю файл **lb.tf**.  
 ```
 resource "yandex_lb_target_group" "lb-group" {
   name      = "lb-group"
@@ -684,7 +684,7 @@ cp -rfp inventory/sample inventory/mycluster
 cp ../kubespray-inv/inventory.ini inventory/mycluster/inventory.ini
 
 # Добавляю внешний IP мастера в сертификат API-сервера
-echo "supplementary_addresses_in_ssl_keys: [62.84.112.24]" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
+echo "supplementary_addresses_in_ssl_keys: [51.250.93.28]" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
 echo "local_path_provisioner_enabled: true" >> inventory/mycluster/group_vars/k8s_cluster/k8s-cluster.yml
 
 # Запускаю установку Kubernetes
@@ -1025,25 +1025,291 @@ kubectl apply -f ingress.yaml
 ### Установка и настройка CI/CD
 
 CI/CD буду настраивать с использованием GitHub Actions.  
+Создаю отдельный сервисный аккаунт на Yandex Cloud для CI с правами container-registry.images.pusher. Также создам ключ который нужен будет для GitHub Secrets.   
+```
+mkdir -p ~/yc-secrets
+chmod 700 ~/yc-secrets
+FOLDER_ID = "b1ga4hft0j50mk1sm7nq"
+CI_SA_ID=$(yc iam service-account create --name ci-sa --folder-id "$FOLDER_ID" --format json | jq -r .id)
+yc resource-manager folder add-access-binding --folder-id "$FOLDER_ID" --role container-registry.images.pusher --service-account-id "$CI_SA_ID"
+yc iam key create --service-account-id "$CI_SA_ID" --output ~/yc-secrets/ci-sa-key.json
+```
+   ![Скрин 23](img/img23.png)  
+
+Загружаю ключ в каталог проекта test-app.  
+```
+cd ~/test-app
+gh secret set YC_SA_KEY < ~/yc-secrets/ci-sa-key.json
+```
+
+Создаю workflow из двух частей: часть для CI - сборка и отправка в регистр Docker образа при любом коммите в репозитории с тестовым приложением;  
+                                часть для CD - сборка и отправка с соответствующим label в регистри, а также деплой соответствующего Docker образа в кластер Kubernetes при создании тега.  
+
+Часть для CI **ci.yaml**  
+```
+name: Build and Push
+on:
+  push:
+    branches:
+      - main
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Get IAM token
+        id: iam
+        uses: yc-actions/yc-iam-token@v1
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_SA_KEY }}
+
+      - name: Login to Yandex Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: cr.yandex
+          username: iam
+          password: ${{ steps.iam.outputs.token }}
+
+      - name: Build and Push Docker image
+        env:
+          REGISTRY_ID: crpdtjg2rugtfvocd2ft
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t cr.yandex/$REGISTRY_ID/test-app:$IMAGE_TAG .
+          docker push cr.yandex/$REGISTRY_ID/test-app:$IMAGE_TAG
+```
+
+Проверяю работу сборки и отправки образа на Container Registry яндекса. На тестовую страницу добавляю изображение. Всё работает, образ обновился. 
+```
+git add .
+git commit -m "добавил изображение"
+git push origin
+```
 
 
+   ![Скрин 25](img/img25.png)  
 
+   ![Скрин 26](img/img26.png)    
 
+   ![Скрин 27](img/img27.png)   
 
+Переходим к настройке CD.  
+Создаю папку k8s и в ней конфигурацию **deployment.yaml**.  
+```
+name: Build and Deploy
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+  
+env:
+  REGISTRY_ID: crpdtjg2rugtfvocd2ft
+  IMAGE_NAME: test-app
+  K8S_NAMESPACE: test-app
+  K8S_DEPLOYMENT: test-nginx-app
+  K8S_CONTAINER: nginx
+  KUBECONFIG: /home/runner/.kube/config
 
+jobs:
+  build-and-push:
+    name: Build & Push Docker image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.vars.outputs.IMAGE_TAG }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      - name: Determine image tag
+        id: vars
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "IMAGE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "IMAGE_TAG=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-Осталось настроить ci/cd систему для автоматической сборки docker image и деплоя приложения при изменении кода.
+      - name: Get IAM token
+        id: iam
+        uses: yc-actions/yc-iam-token@v1
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_SA_KEY }}
 
-Цель:
+      - name: Login to Yandex Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: cr.yandex
+          username: iam
+          password: ${{ steps.iam.outputs.token }}
 
-1. Автоматическая сборка docker образа при коммите в репозиторий с тестовым приложением.
-2. Автоматический деплой нового docker образа.
+      - name: Build and Push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: |
+            cr.yandex/${{ env.REGISTRY_ID }}/${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.IMAGE_TAG }}
+            ${{ github.ref_type == 'branch' && format('cr.yandex/{0}/{1}:latest', env.REGISTRY_ID, env.IMAGE_NAME) || '' }}
+```
+ 
+Получаю сертификат kubernetes.  
+```
+sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'
+```
+Перехожу на докальную машину и добавляю адрес Kubernetes API.  
+```
+gh secret set K8S_SERVER --body 'https://51.250.93.28:6443'
+```
+Добавляю полученный сертификат.  
+```
+gh secret set K8S_CA
+```
+Обновляю содержание конфигурации **ci.yaml**.  
+```
+name: Build and Deploy
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+  
+env:
+  REGISTRY_ID: crpdtjg2rugtfvocd2ft
+  IMAGE_NAME: test-app
+  K8S_NAMESPACE: test-app
+  K8S_DEPLOYMENT: test-nginx-app
+  K8S_CONTAINER: nginx
+  KUBECONFIG: /home/runner/.kube/config
 
-Можно использовать [teamcity](https://www.jetbrains.com/ru-ru/teamcity/), [jenkins](https://www.jenkins.io/), [GitLab CI](https://about.gitlab.com/stages-devops-lifecycle/continuous-integration/) или GitHub Actions.
+jobs:
+  build-and-push:
+    name: Build & Push Docker image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.vars.outputs.IMAGE_TAG }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-Ожидаемый результат:
+      - name: Determine image tag
+        id: vars
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "IMAGE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "IMAGE_TAG=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-1. Интерфейс ci/cd сервиса доступен по http.
-2. При любом коммите в репозиторие с тестовым приложением происходит сборка и отправка в регистр Docker образа.
-3. При создании тега (например, v1.0.0) происходит сборка и отправка с соответствующим label в регистри, а также деплой соответствующего Docker образа в кластер Kubernetes.
+      - name: Get IAM token
+        id: iam
+        uses: yc-actions/yc-iam-token@v1
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_SA_KEY }}
+
+      - name: Login to Yandex Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: cr.yandex
+          username: iam
+          password: ${{ steps.iam.outputs.token }}
+
+      - name: Build and Push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: |
+            cr.yandex/${{ env.REGISTRY_ID }}/${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.IMAGE_TAG }}
+            ${{ github.ref_type == 'branch' && format('cr.yandex/{0}/{1}:latest', env.REGISTRY_ID, env.IMAGE_NAME) || '' }}
+
+  deploy:
+    name: Deploy to Kubernetes
+    needs: build-and-push
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Prepare kubeconfig
+        run: |
+          mkdir -p /home/runner/.kube
+          printf '%s\n' "${{ secrets.KUBECONFIG }}" > $KUBECONFIG
+          chmod 600 $KUBECONFIG
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'v1.29.0'
+
+      - name: Verify cluster access
+        run: kubectl get nodes
+
+      - name: Create/Update Registry Secret
+        env:
+          YC_SA_KEY: ${{ secrets.YC_SA_KEY }}
+        run: |
+          echo "$YC_SA_KEY" > key.json
+          # Создаем секрет с именем ycr-secret (как в deployment.yaml)
+          kubectl create secret docker-registry ycr-secret \
+            --docker-server=cr.yandex \
+            --docker-username=json_key \
+            --docker-password="$(cat key.json)" \
+            -n ${{ env.K8S_NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+          rm key.json
+
+      - name: Update deployment image
+        env:
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          kubectl -n "${{ env.K8S_NAMESPACE }}" set image \
+            deployment/"${{ env.K8S_DEPLOYMENT }}" \
+            "${{ env.K8S_CONTAINER }}=cr.yandex/${{ env.REGISTRY_ID }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}"
+
+      - name: Wait for rollout
+        run: |
+          kubectl -n "${{ env.K8S_NAMESPACE }}" rollout status \
+            deployment/"${{ env.K8S_DEPLOYMENT }}" --timeout=180s
+```
+Отправляю изменения в репозиторий.  
+```
+git add .
+git commit -m "добавил этап cd в ci.yaml"
+git push origin
+```
+   ![Скрин 28](img/img28.png)  
+
+Как видим обновление образа на Container Registry выполнилось, а деплой образа в кластер Kubernetes не было.  
+Добавляю новый тег и пушу в гитхаб.  
+```
+git add .
+git commit -m 'v1.0.4'
+git tag v1.0.4
+git push origin main --tags
+```
+   ![Скрин 29](img/img29.png)  
+
+   ![Скрин 30](img/img30.png)  
+
+Оба этапа прошли успешно. Тестовая страница обновилась, появилось изображение.  
+
+Ссылка на [тестовую страницу](http://app.51.250.77.177.nip.io).  
+Ссылка на [страницу grafana](http://grafana.51.250.77.177.nip.io). Логин: admin, пароль:1976.  
+Ссылка на [репозиторий test-app](https://github.com/AyratTukay/test-app).  
+Для оперативной связи: +79172722290, макс или телеграмм (вдруг ноды отключатся).  
+ 
