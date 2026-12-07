@@ -25,7 +25,7 @@ contrib/terraform/aws/credentials.tfvars
 *~
 vagrant/
 plugins/mitogen
-
+sa-key.json
 # Ansible inventory
 inventory/*
 !inventory/local

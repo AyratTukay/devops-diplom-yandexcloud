@@ -345,7 +345,7 @@ terraform apply
   ![Скрин 2](img/img2.png)  
 
 
-Перехожу в папку **infrastructure** для создания конфигурации Terrafrom для настройки S3-бэкенда и создания сети VPC с тремя подсетями в разных зонах доступности.  
+Перехожу в папку **infrastructure** для создания конфигурации Terraform для настройки S3-бэкенда и создания сети VPC с тремя подсетями в разных зонах доступности.  
 Пока структура дипломного задания следующая:  
 ```
 .
@@ -721,7 +721,7 @@ chmod 600 ~/.kube/config
 │   └── index.html
 └── nginx.conf
 ```
-Простая html страница (**infex.html**).  
+Простая html страница (**index.html**).  
 ```
 <!DOCTYPE html>
 <html lang="ru">
@@ -806,7 +806,7 @@ kubectl patch svc grafana -n monitoring -p '{"spec": {"type": "NodePort", "ports
 ```
    ![Скрин 14](img/img14.png)  
 
-Проверяю работу Grafana. Перехожу на страницу http://51.250.93.28:30300/. Страница открывается, но prometheus показывает ошибку "Data source not found". Удалось достич работоспособности путём замены образа в grafana на стабильный релиз.  
+Проверяю работу Grafana. Перехожу на страницу http://51.250.93.28:30300/. Страница открывается, но prometheus показывает ошибку "Data source not found". Удалось достичь работоспособности путём замены образа в grafana на стабильный релиз.  
 ```
 kubectl set image deployment/grafana grafana=grafana/grafana:11.2.2 -n monitoring
 kubectl rollout status deployment grafana -n monitoring
@@ -838,6 +838,15 @@ spec:
     spec:
       imagePullSecrets:
         - name: ycr-secret
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: test-nginx-app
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: nginx
           image: cr.yandex/crpdtjg2rugtfvocd2ft/test-app:v1.0.0
@@ -845,11 +854,11 @@ spec:
             - containerPort: 80
           resources:
             requests:
-              cpu: "500m"
-              memory: "100Mi"
+              cpu: "50m"
+              memory: "64Mi"
             limits:
-              cpu: "500m"
-              memory: "100Mi"
+              cpu: "200m"
+              memory: "128Mi"
 ---
 apiVersion: v1
 kind: Service
@@ -1020,18 +1029,17 @@ kubectl apply -f ingress.yaml
 3. Дашборды в grafana отображающие состояние Kubernetes кластера.
 4. Http доступ на 80 порту к тестовому приложению.
 
-
-
 ### Установка и настройка CI/CD
 
 CI/CD буду настраивать с использованием GitHub Actions.  
-Создаю отдельный сервисный аккаунт на Yandex Cloud для CI с правами container-registry.images.pusher. Также создам ключ который нужен будет для GitHub Secrets.   
+Создаю отдельный сервисный аккаунт на Yandex Cloud для CI с правами container-registry.images.pusher и container-registry.images.puller. Также создам ключ который нужен будет для GitHub Secrets.   
 ```
 mkdir -p ~/yc-secrets
 chmod 700 ~/yc-secrets
-FOLDER_ID = "b1ga4hft0j50mk1sm7nq"
+FOLDER_ID="b1ga4hft0j50mk1sm7nq"
 CI_SA_ID=$(yc iam service-account create --name ci-sa --folder-id "$FOLDER_ID" --format json | jq -r .id)
 yc resource-manager folder add-access-binding --folder-id "$FOLDER_ID" --role container-registry.images.pusher --service-account-id "$CI_SA_ID"
+yc resource-manager folder add-access-binding --folder-id "$FOLDER_ID" --role container-registry.images.puller --service-account-id "$CI_SA_ID"
 yc iam key create --service-account-id "$CI_SA_ID" --output ~/yc-secrets/ci-sa-key.json
 ```
    ![Скрин 23](img/img23.png)  
@@ -1045,7 +1053,7 @@ gh secret set YC_SA_KEY < ~/yc-secrets/ci-sa-key.json
 Создаю workflow из двух частей: часть для CI - сборка и отправка в регистр Docker образа при любом коммите в репозитории с тестовым приложением;  
                                 часть для CD - сборка и отправка с соответствующим label в регистри, а также деплой соответствующего Docker образа в кластер Kubernetes при создании тега.  
 
-Часть для CI **ci.yaml**  
+Часть для CI **ci-cd.yaml**  
 ```
 name: Build and Push
 on:
@@ -1167,7 +1175,7 @@ jobs:
 ```
 sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}'
 ```
-Перехожу на докальную машину и добавляю адрес Kubernetes API.  
+Добавляю адрес Kubernetes API.  
 ```
 gh secret set K8S_SERVER --body 'https://51.250.93.28:6443'
 ```
@@ -1175,7 +1183,7 @@ gh secret set K8S_SERVER --body 'https://51.250.93.28:6443'
 ```
 gh secret set K8S_CA
 ```
-Обновляю содержание конфигурации **ci.yaml**.  
+Обновляю содержание конфигурации **ci-cd.yaml**.  
 ```
 name: Build and Deploy
 on:
@@ -1185,7 +1193,7 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
-  
+
 env:
   REGISTRY_ID: crpdtjg2rugtfvocd2ft
   IMAGE_NAME: test-app
@@ -1289,7 +1297,7 @@ jobs:
 Отправляю изменения в репозиторий.  
 ```
 git add .
-git commit -m "добавил этап cd в ci.yaml"
+git commit -m "добавил этап cd в ci-cd.yaml"
 git push origin
 ```
    ![Скрин 28](img/img28.png)  
@@ -1309,7 +1317,7 @@ git push origin main --tags
 Оба этапа прошли успешно. Тестовая страница обновилась, появилось изображение.  
 
 
-Все ожидаемые результаты по дипломному проекту выполнены. Инфраструктура развёрнута, Kubernetes кластер работает, система могиторинга настроена. Сборка тестового приложения с использованием Docker-контейнеров работает. Настроены CI для автоматической сборки и тестирования, CD для автоматического развёртывания приложения. 
+Все ожидаемые результаты по дипломному проекту выполнены. Инфраструктура развёрнута, Kubernetes кластер работает, система могиторинга настроена. Сборка тестового приложения с использованием Docker-контейнеров работает. Настроены CI для автоматической сборки и тестирования, CD для автоматического развёртывания приложения.   
 Ссылка на [тестовую страницу](http://app.51.250.77.177.nip.io).  
 Ссылка на [страницу grafana](http://grafana.51.250.77.177.nip.io). Логин: admin, пароль:1976.  
 Ссылка на [репозиторий test-app](https://github.com/AyratTukay/test-app).  
